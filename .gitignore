@@ -1,0 +1,9 @@
+dist/
+out/
+*.apk
+*.jks
+*.keystore
+signing-info.txt
+local.properties
+__pycache__/
+*.pyc

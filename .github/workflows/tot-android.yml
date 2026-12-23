@@ -1,0 +1,333 @@
+name: ToT Android arm64 APK
+
+on:
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: 'Upstream FlClash tag (leave empty for latest stable release)'
+        required: false
+        type: string
+      force_rebuild:
+        description: 'Rebuild and overwrite release asset even if tot-<tag> already exists'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tot-android-arm64
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: chen08209/FlClash
+  APP_ID: io.github.gittuyn.tot
+  APP_NAME: ToT
+  DEFAULT_CERT_SHA256: '0690eee04e77c7f6906a3b296df4d391888f227a2d7d28043d980f495d1acfe7'
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      build: ${{ steps.release.outputs.build }}
+      publish: ${{ steps.release.outputs.publish }}
+      exists: ${{ steps.release.outputs.exists }}
+    steps:
+      - name: Detect target upstream FlClash release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.upstream_tag }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$INPUT_TAG" ]]; then
+            tag="$INPUT_TAG"
+          else
+            tag=$(gh api "repos/$UPSTREAM_REPO/releases/latest" --jq '.tag_name')
+          fi
+
+          if [[ ! "$tag" =~ ^v[0-9]+([.][0-9]+)+(-pre\.[0-9]+(\+[0-9]+)?)?$ ]]; then
+            echo "::error::Unexpected upstream release tag: $tag"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+          status=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/tot-$tag" --silent --include 2>&1) && exists=true || {
+            if [[ "$status" == *'(HTTP 404)'* ]]; then
+              exists=false
+            else
+              echo "::error::Could not check existing release: $status"
+              exit 1
+            fi
+          }
+          echo "exists=$exists" >> "$GITHUB_OUTPUT"
+
+          if [[ "$exists" == false || "$FORCE_REBUILD" == true ]]; then
+            echo 'publish=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'publish=false' >> "$GITHUB_OUTPUT"
+          fi
+
+          if [[ "$exists" == false || "$EVENT_NAME" == workflow_dispatch ]]; then
+            echo 'build=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'build=false' >> "$GITHUB_OUTPUT"
+            echo "ToT release tot-$tag already exists."
+          fi
+
+  build:
+    needs: detect
+    if: needs.detect.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout ToT builder repository
+        uses: actions/checkout@v4
+        with:
+          path: tot
+          fetch-depth: 0
+
+      - name: Clone exact upstream FlClash release tag
+        env:
+          UPSTREAM_TAG: ${{ needs.detect.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$UPSTREAM_TAG" \
+            "https://github.com/$UPSTREAM_REPO.git" upstream
+          cd upstream
+          git -c url.https://github.com/.insteadOf=git@github.com: \
+            submodule update --init --recursive --depth 1
+          upstream_commit=$(git rev-parse HEAD)
+          echo "UPSTREAM_COMMIT=$upstream_commit" >> "$GITHUB_ENV"
+          echo "Checked out $UPSTREAM_REPO@$UPSTREAM_TAG ($upstream_commit)"
+
+      - name: Read upstream toolchain versions
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tot/scripts/read-upstream-toolchain.py \
+            --upstream-dir upstream \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Apply ToT branding and release version
+        env:
+          UPSTREAM_TAG: ${{ needs.detect.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tot/scripts/apply-tot-branding.py \
+            --upstream-dir upstream \
+            --overlay-dir tot/overlay \
+            --tag "$UPSTREAM_TAG" \
+            --app-id "$APP_ID" \
+            --app-name "$APP_NAME"
+
+      - name: Validate and configure Android signing
+        shell: bash
+        env:
+          KEYSTORE: ${{ secrets.KEYSTORE }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -eu
+          for name in KEYSTORE KEY_ALIAS STORE_PASSWORD KEY_PASSWORD; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Required signing secret $name is missing"
+              exit 1
+            fi
+          done
+          printf '%s' "$KEYSTORE" | base64 --decode > upstream/android/app/keystore.jks
+          chmod 600 upstream/android/app/keystore.jks
+          test -s upstream/android/app/keystore.jks
+          python3 -c 'import json, os
+          pairs = (("keyAlias", "KEY_ALIAS"), ("storePassword", "STORE_PASSWORD"), ("keyPassword", "KEY_PASSWORD"))
+          with open("upstream/android/local.properties", "a", encoding="ascii") as output:
+              for key, env in pairs:
+                  value = json.dumps(os.environ[env], ensure_ascii=True)[1:-1].replace(" ", "\\ ")
+                  output.write(f"{key}={value}\n")'
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.toolchain.outputs.go_version }}
+          cache-dependency-path: upstream/${{ steps.toolchain.outputs.go_cache_path }}
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ steps.toolchain.outputs.flutter_version }}
+          cache: true
+
+      - name: Setup NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: ${{ steps.toolchain.outputs.ndk_version }}
+          add-to-path: true
+          link-to-sdk: true
+
+      - name: Setup Rust toolchain (from upstream rust-toolchain.toml)
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd upstream/concord && rustc --version && cargo --version)
+          (cd upstream/android/core/jni && rustc --version && rustup target list --installed)
+          go version
+          flutter --version
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: tot-android-arm64
+          workspaces: |
+            upstream/concord
+            upstream/android/core/jni
+
+      - name: Install Flutter dependencies
+        working-directory: upstream
+        run: flutter pub get
+
+      - name: Fetch and verify CA certificates
+        working-directory: upstream
+        env:
+          CA_BUNDLE: ${{ steps.toolchain.outputs.ca_bundle }}
+          CA_BUNDLE_SHA256: ${{ steps.toolchain.outputs.ca_bundle_sha256 }}
+          CA_BUNDLE_PATH: ${{ steps.toolchain.outputs.ca_bundle_path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname "$CA_BUNDLE_PATH")"
+          curl -fsSL --retry 3 -o "$CA_BUNDLE_PATH" "https://curl.se/ca/$CA_BUNDLE"
+          echo "$CA_BUNDLE_SHA256  $CA_BUNDLE_PATH" | sha256sum -c -
+
+      - name: Build ToT Android arm64 APK
+        working-directory: upstream
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+          UPSTREAM_TAG: ${{ needs.detect.outputs.tag }}
+        run: dart tool/package.dart android --arch arm64 --tag "$UPSTREAM_TAG" --env stable -v
+
+      - name: Verify and stage APK
+        env:
+          UPSTREAM_TAG: ${{ needs.detect.outputs.tag }}
+          EXPECTED_CERT_SHA256: ${{ vars.SIGNING_CERT_SHA256 || env.DEFAULT_CERT_SHA256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t apks < <(find upstream/dist -type f -name '*.apk')
+          test "${#apks[@]}" -eq 1
+
+          mkdir -p out
+          version="${UPSTREAM_TAG#v}"
+          apk_name="ToT-${version}-android-arm64-v8a.apk"
+          cp "${apks[0]}" "out/$apk_name"
+
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          "$tools/apksigner" verify --verbose --print-certs "out/$apk_name" | tee /tmp/apk-signature.txt
+          grep -Fx 'Number of signers: 1' /tmp/apk-signature.txt
+          grep -Fi "V2 Signer: certificate SHA-256 digest: $EXPECTED_CERT_SHA256" /tmp/apk-signature.txt
+
+          "$tools/aapt" dump badging "out/$apk_name" > /tmp/apk-badging.txt
+          grep -F "package: name='$APP_ID'" /tmp/apk-badging.txt
+          grep -Fx "application-label:'$APP_NAME'" /tmp/apk-badging.txt
+
+          unzip -Z1 "out/$apk_name" > /tmp/apk-files.txt
+          echo "=== Native arm64-v8a libraries ==="
+          grep '^lib/arm64-v8a/.*\.so$' /tmp/apk-files.txt
+          grep -Fx 'lib/arm64-v8a/libcore_jni.so' /tmp/apk-files.txt
+
+          (cd out && sha256sum "$apk_name" > SHA256SUMS.txt)
+          cat out/SHA256SUMS.txt
+          apk_sha256=$(awk '{print $1}' out/SHA256SUMS.txt)
+          echo "APK_NAME=$apk_name" >> "$GITHUB_ENV"
+          echo "APK_SHA256=$apk_sha256" >> "$GITHUB_ENV"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tot-android-arm64
+          path: out/*
+          if-no-files-found: error
+
+      - name: Record last built upstream release
+        if: needs.detect.outputs.publish == 'true'
+        working-directory: tot
+        env:
+          UPSTREAM_TAG: ${{ needs.detect.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -c 'import datetime, json, os
+          data = {
+              "upstream_repo": os.environ["UPSTREAM_REPO"],
+              "upstream_tag": os.environ["UPSTREAM_TAG"],
+              "upstream_commit": os.environ["UPSTREAM_COMMIT"],
+              "apk_name": os.environ["APK_NAME"],
+              "apk_sha256": os.environ["APK_SHA256"],
+              "built_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+          }
+          with open("last-built.json", "w", encoding="utf-8") as fh:
+              json.dump(data, fh, indent=2)
+              fh.write("\n")'
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add last-built.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): record tot-$UPSTREAM_TAG"
+            git pull --rebase origin main
+            git push origin HEAD:refs/heads/main
+          fi
+
+      - name: Publish ToT release
+        if: needs.detect.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ needs.detect.outputs.tag }}
+          RELEASE_EXISTS: ${{ needs.detect.outputs.exists }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_tag="tot-$UPSTREAM_TAG"
+          notes=$(cat <<EOF
+          ToT Android arm64-v8a build based on upstream [FlClash $UPSTREAM_TAG](https://github.com/$UPSTREAM_REPO/releases/tag/$UPSTREAM_TAG) (\`$UPSTREAM_COMMIT\`).
+
+          - Package ID: \`$APP_ID\`
+          - Independently signed release build
+          - Upstream source: https://github.com/$UPSTREAM_REPO (mirror: https://github.com/gittuyn/FlClash)
+          - License: GNU GPL-3.0 (see \`LICENSE\` in this repository)
+          EOF
+          )
+          if [[ "$RELEASE_EXISTS" == true ]]; then
+            gh release upload "$release_tag" "out/$APK_NAME" "out/SHA256SUMS.txt" \
+              --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$release_tag" \
+              --repo "$GITHUB_REPOSITORY" \
+              --notes "$notes"
+          else
+            gh release create "$release_tag" "out/$APK_NAME" "out/SHA256SUMS.txt" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target main \
+              --title "ToT $UPSTREAM_TAG" \
+              --notes "$notes"
+          fi
