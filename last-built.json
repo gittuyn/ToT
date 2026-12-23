@@ -1,0 +1,8 @@
+{
+  "upstream_repo": "chen08209/FlClash",
+  "upstream_tag": "v0.9.7",
+  "upstream_commit": "d488ab617865816df06690b39a98f5a14c9b7f46",
+  "apk_name": "ToT-0.9.7-android-arm64-v8a.apk",
+  "apk_sha256": "52f7a472e52fe450d2840763f4c9753397c360eba662b5d25c38dd5b9a65757b",
+  "built_at_utc": "2026-12-23T02:08:53Z"
+}
